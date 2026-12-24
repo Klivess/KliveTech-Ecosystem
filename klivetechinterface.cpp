@@ -10,6 +10,7 @@
 #include <esp_wifi.h>
 #include <mbedtls/base64.h>
 #include <mbedtls/md.h>
+#include <mbedtls/x509_crt.h>
 #include <Update.h>
 
 KliveTech *KliveTech::activeInstance = nullptr;
@@ -19,6 +20,47 @@ const char *KliveTech::EndCommand = "{endComm}";
 
 namespace
 {
+constexpr unsigned long WebSocketFailureLogIntervalMs = 30000;
+constexpr unsigned long WifiConnectTimeoutMs = 45000;
+constexpr unsigned long WifiConnectRetryMs = 10000;
+
+bool IsValidPemCertificate(const char *certificate)
+{
+    if (certificate == nullptr || certificate[0] == '\0')
+    {
+        return false;
+    }
+
+    mbedtls_x509_crt chain;
+    mbedtls_x509_crt_init(&chain);
+    const int result = mbedtls_x509_crt_parse(
+        &chain,
+        reinterpret_cast<const unsigned char *>(certificate),
+        strlen(certificate) + 1);
+    mbedtls_x509_crt_free(&chain);
+    return result == 0;
+}
+
+void LogWebSocketStatus(const char *message, const uint8_t *detail, size_t detailLength)
+{
+    Serial.print(message);
+    if (detail != nullptr && detailLength > 0)
+    {
+        Serial.print(": ");
+        const size_t printableLength = std::min(detailLength, static_cast<size_t>(160));
+        for (size_t index = 0; index < printableLength; ++index)
+        {
+            const char value = static_cast<char>(detail[index]);
+            Serial.print(value >= 32 && value <= 126 ? value : '?');
+        }
+        if (detailLength > printableLength)
+        {
+            Serial.print("...");
+        }
+    }
+    Serial.println();
+}
+
 String MacToID(const uint8_t address[6])
 {
     char value[13];
@@ -232,6 +274,11 @@ bool KliveTech::CreateKliveTechHub(const char *name, const KliveTechHubConfig &c
         Serial.println("KliveTech hub configuration is incomplete. TLS hubs require a CA certificate.");
         return false;
     }
+    if (config.useTLS && !IsValidPemCertificate(config.caCertificate))
+    {
+        Serial.println("KliveTech hub TLS CA certificate is not valid PEM.");
+        return false;
+    }
     if (activeInstance != nullptr && activeInstance != this)
     {
         Serial.println("KliveTech supports one active instance per ESP32.");
@@ -346,9 +393,20 @@ bool KliveTech::ConnectHubToWifi()
     WiFi.setSleep(false);
     WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
 
+    // A single association attempt can stall, for example when the access point
+    // still holds the session from before a reset, so start again periodically.
     const unsigned long started = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - started < 30000)
+    unsigned long attemptStarted = started;
+    while (WiFi.status() != WL_CONNECTED && millis() - started < WifiConnectTimeoutMs)
     {
+        if (millis() - attemptStarted >= WifiConnectRetryMs)
+        {
+            Serial.printf("KliveTech hub still joining Wi-Fi (status %d); retrying.\n", WiFi.status());
+            WiFi.disconnect();
+            delay(100);
+            WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
+            attemptStarted = millis();
+        }
         delay(100);
     }
 
@@ -431,11 +489,16 @@ bool KliveTech::ConfigureWebSocket()
     webSocket->enableHeartbeat(15000, 3000, 2);
     if (useTLS)
     {
-        webSocket->beginSslWithCA(
+        // WebSocketsClient (2.7.2) never initializes its client certificate and
+        // key pointers. Left alone, heap garbage is loaded as a TLS client
+        // certificate, so connections fail or crash. Set them explicitly.
+        webSocket->beginSslWithClientKey(
             omnipotentHost.c_str(),
             omnipotentPort,
             omnipotentPath.c_str(),
             caCertificate.c_str(),
+            nullptr,
+            nullptr,
             "klivetech-v2");
     }
     else
@@ -2213,16 +2276,35 @@ void KliveTech::WebSocketEvent(WStype_t type, uint8_t *payload, size_t length)
     if (type == WStype_CONNECTED)
     {
         activeInstance->omnipotentConnected = true;
+        activeInstance->lastWebSocketFailureLog = 0;
+        Serial.println("KliveTech WebSocket connected to Omnipotent.");
         activeInstance->SendHello();
         activeInstance->SendInventory();
     }
     else if (type == WStype_DISCONNECTED)
     {
+        const bool wasConnected = activeInstance->omnipotentConnected;
         activeInstance->omnipotentConnected = false;
+        const unsigned long now = millis();
+        if (wasConnected || activeInstance->lastWebSocketFailureLog == 0 ||
+            now - activeInstance->lastWebSocketFailureLog >= WebSocketFailureLogIntervalMs)
+        {
+            activeInstance->lastWebSocketFailureLog = now;
+            LogWebSocketStatus(
+                wasConnected
+                    ? "KliveTech disconnected from Omnipotent; retrying"
+                    : "KliveTech WebSocket connection failed; retrying",
+                payload,
+                length);
+        }
     }
     else if (type == WStype_TEXT)
     {
         activeInstance->HandleHubWebSocketText(payload, length);
+    }
+    else if (type == WStype_ERROR)
+    {
+        LogWebSocketStatus("KliveTech WebSocket error", payload, length);
     }
 }
 
@@ -2853,6 +2935,77 @@ bool KliveTech::PublishBinaryStreamable(const char *streamID, const uint8_t *dat
     streamable->lastChecked = millis();
     xSemaphoreGive(streamableMutex);
     return true;
+}
+
+bool KliveTech::SetBatteryLowVoltage(float volts)
+{
+    if (!std::isfinite(volts) || volts <= 0)
+    {
+        return false;
+    }
+    portENTER_CRITICAL(&batteryLock);
+    batteryLowVolts = volts;
+    portEXIT_CRITICAL(&batteryLock);
+    return true;
+}
+
+bool KliveTech::ReportBattery(float volts, int percent)
+{
+    if (streamableMutex == nullptr || !std::isfinite(volts) || volts <= 0 ||
+        percent < -1 || percent > 100)
+    {
+        return false;
+    }
+    portENTER_CRITICAL(&batteryLock);
+    batteryVolts = volts;
+    batteryPercent = percent;
+    portEXIT_CRITICAL(&batteryLock);
+
+    xSemaphoreTake(streamableMutex, portMAX_DELAY);
+    const RegisteredStreamable *registered = FindStreamable("battery");
+    const bool exists = registered != nullptr;
+    const bool usable = exists && registered->valueType.equals("json") &&
+                        registered->mode == KliveTechStreamMode::OnChange;
+    xSemaphoreGive(streamableMutex);
+    if (exists)
+    {
+        // False means the sketch already uses the name "battery" for its own stream.
+        return usable;
+    }
+
+    // Registered on the first reading, so mains-powered gadgets never show one.
+    return CreateJsonStreamable(
+        "battery",
+        [this]() { return BuildBatteryReading(); },
+        1000,
+        KliveTechStreamMode::OnChange);
+}
+
+String KliveTech::BuildBatteryReading()
+{
+    portENTER_CRITICAL(&batteryLock);
+    const float volts = batteryVolts;
+    const int percent = batteryPercent;
+    const float lowVolts = batteryLowVolts;
+    portEXIT_CRITICAL(&batteryLock);
+
+    // Two decimals keep measurement noise from looking like a change.
+    char json[80];
+    int length = snprintf(json, sizeof(json), "{\"volts\":%.2f", static_cast<double>(volts));
+    if (percent >= 0)
+    {
+        length += snprintf(json + length, sizeof(json) - length, ",\"percent\":%d", percent);
+    }
+    if (lowVolts > 0)
+    {
+        length += snprintf(
+            json + length,
+            sizeof(json) - length,
+            ",\"low\":%s",
+            volts <= lowVolts ? "true" : "false");
+    }
+    snprintf(json + length, sizeof(json) - length, "}");
+    return String(json);
 }
 
 size_t KliveTech::GetStreamableCount() const

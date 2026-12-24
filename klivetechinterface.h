@@ -132,6 +132,17 @@ public:
     bool PublishStringStreamable(const char *streamID, const String &value);
     bool PublishJsonStreamable(const char *streamID, const String &serializedJson);
     bool PublishBinaryStreamable(const char *streamID, const uint8_t *data, size_t length);
+
+    // Reports the battery to Omnipotent, which shows it beside the gadget and
+    // sends one alert when it gets low. The latest reading is kept and resent
+    // after a reconnect, so call this whenever a new reading is taken. Leave
+    // percent out when the charge can only be judged from the voltage.
+    bool ReportBattery(float volts, int percent = -1);
+
+    // The voltage at or below which this gadget's battery counts as low. It
+    // depends on the cells, so without it Omnipotent can only judge by percent.
+    bool SetBatteryLowVoltage(float volts);
+
     size_t GetStreamableCount() const;
     size_t GetDroppedStreamMessageCount() const;
 
@@ -297,6 +308,7 @@ private:
     bool bluetoothStarted = false;
     volatile bool connectedToHub = false;
     volatile bool omnipotentConnected = false;
+    unsigned long lastWebSocketFailureLog = 0;
     volatile size_t connectedGadgetCount = 0;
     uint8_t currentHubAddress[6] = {0};
     uint8_t currentRelayChannel = 1;
@@ -309,6 +321,10 @@ private:
     QueueHandle_t streamMessageQueue = nullptr;
     SemaphoreHandle_t actionMutex = nullptr;
     SemaphoreHandle_t streamableMutex = nullptr;
+    portMUX_TYPE batteryLock = portMUX_INITIALIZER_UNLOCKED;
+    float batteryVolts = 0;
+    int batteryPercent = -1;
+    float batteryLowVolts = 0;
     TaskHandle_t callLoopTask = nullptr;
     WebSocketsClient *webSocket = nullptr;
     bool firmwareUpdateActive = false;
@@ -388,6 +404,7 @@ private:
         const char *streamID,
         const String &serializedJson,
         const char *expectedValueType);
+    String BuildBatteryReading();
     String BuildStreamDefinition(const RegisteredStreamable &streamable) const;
     String BuildStreamManifest() const;
     String BuildStreamSample(

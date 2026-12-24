@@ -88,8 +88,10 @@ See [`examples/Hub/Hub.ino`](examples/Hub/Hub.ino), [`examples/RelayedGadget/Rel
 1. Start Omnipotent once. KliveTech creates a sensitive `KliveTechHubAccessToken` global setting containing a random 256-bit value.
 2. Copy that value into the hub sketch's `accessToken` field.
 3. Choose a separate long random relay network key and put it in the hub and every gadget which may join it.
-4. Install the root CA which signs the HTTPS certificate exposed by Omnipotent. TLS mode intentionally refuses to start without a CA certificate.
+4. Install the root CA which signs the HTTPS certificate exposed by Omnipotent. TLS mode parses the supplied PEM and refuses to start when it is missing or malformed.
 5. Flash the hub, then the gadgets. The WebSocket endpoint is `wss://<host>/klivetech/hub/connect`.
+
+`CreateKliveTechHub` confirms local Wi-Fi, ESP-NOW, and client setup. The later serial message `KliveTech WebSocket connected to Omnipotent.` confirms the actual WSS upgrade; connection failures and disconnects are logged with bounded retry noise.
 
 For isolated local development only, `useTLS` may be set to `false` with Omnipotent's HTTP port. Do not expose that configuration to the internet.
 
@@ -144,6 +146,19 @@ kliveTech.PublishBinaryStreamable("camera_preview", jpegData, jpegLength);
 Getters execute on KliveTech's background task. They must finish quickly, must not wait for network activity, and must be safe to run concurrently with `loop()`. Protect multi-field application state with an appropriate critical section or mutex. Publication calls return `false` when the stream ID or value is invalid, the stream is unavailable, or bounded transport capacity cannot accept the publication. A `true` result means the value was accepted locally, not that Omnipotent has acknowledged delivery. Treat `false` as backpressure: retain or coalesce the latest state and retry later, rather than spinning in a tight retry loop.
 
 Omnipotent can enable or disable an individual Streamable and adjust its interval through the Streamable configuration operation. The library enforces its local minimum interval even when a smaller value is requested. `GetStreamableCount()` returns the number registered on the gadget. `GetDroppedStreamMessageCount()` includes invalid or rejected publications, queue overflow, and stale telemetry coalesced during reconnect recovery, and is useful for health monitoring.
+
+### Battery level
+
+A battery-powered gadget reports its battery with one call. It works after `CreateKliveTechGadget`, and Omnipotent does the rest: a battery icon beside the gadget on the website, and one Discord message when it gets low.
+
+```cpp
+kliveTech.SetBatteryLowVoltage(2.3f);  // depends on your cells
+kliveTech.ReportBattery(2.71f, 60);    // volts, then percent if you can estimate it
+```
+
+- The reading travels as an `OnChange` JSON Streamable named `battery`: `{"volts":2.71,"percent":60,"low":false}`. `percent` and `low` are left out when unknown.
+- With `SetBatteryLowVoltage`, the gadget decides when it is low. Without it, Omnipotent treats 15% or less as low. A gadget that sends only volts never raises an alert.
+- There is one alert per low battery, even across restarts. It is armed again once the battery has clearly recovered: 30% or more, or 8% above the voltage that raised the alert.
 
 ### Streamable wire behavior
 
