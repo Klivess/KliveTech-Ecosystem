@@ -486,7 +486,10 @@ bool KliveTech::ConfigureWebSocket()
     }
     webSocket->onEvent(WebSocketEvent);
     webSocket->setReconnectInterval(5000);
-    webSocket->enableHeartbeat(15000, 3000, 2);
+    // WebSockets 2.7.2 keeps its count of missed pongs when a link ends, and only a
+    // pong clears it. So after a drop, the next link ends if its first pong is late.
+    // With 3 s, a slow server or a short Wi-Fi gap kept hubs reconnecting.
+    webSocket->enableHeartbeat(15000, 10000, 2);
     if (useTLS)
     {
         // WebSocketsClient (2.7.2) never initializes its client certificate and
