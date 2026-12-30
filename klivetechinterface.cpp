@@ -1118,8 +1118,8 @@ int KliveTech::WriteFirmwareUpdateChunk(JsonVariantConst requestData, JsonObject
     }
 
     uint64_t requestedOffset = parsed["Offset"] | UINT64_MAX;
-    const char *encoded = parsed["Data"] | nullptr;
-    if (requestedOffset != firmwareBytesWritten || encoded == nullptr)
+    const char *encoded = parsed["Data"] | "";
+    if (requestedOffset != firmwareBytesWritten)
     {
         response["Error"] = "Firmware chunk offset is not the next expected offset";
         response["NextOffset"] = firmwareBytesWritten;
