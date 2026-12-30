@@ -23,6 +23,16 @@ namespace
 constexpr unsigned long WebSocketFailureLogIntervalMs = 30000;
 constexpr unsigned long WifiConnectTimeoutMs = 45000;
 constexpr unsigned long WifiConnectRetryMs = 10000;
+// Long enough for a whole join: scan, sign-in and address took up to 7 s.
+constexpr unsigned long WifiRejoinRetryMs = 20000;
+constexpr unsigned long WifiLostRestartMs = 300000;
+
+// The core can leave its status at "connected" when the router expires the
+// hub's session, so the address is checked too.
+bool WifiReady()
+{
+    return WiFi.status() == WL_CONNECTED && WiFi.STA.hasIP();
+}
 
 bool IsValidPemCertificate(const char *certificate)
 {
@@ -320,7 +330,10 @@ bool KliveTech::CreateKliveTechHub(const char *name, const KliveTechHubConfig &c
         return false;
     }
 
-    if (!ConnectHubToWifi() || !StartRelayRadio())
+    // Without Wi-Fi the hub starts anyway and keeps trying, for example while the
+    // router is still starting after a power cut.
+    ConnectHubToWifi();
+    if (!StartRelayRadio())
     {
         mode = DeviceMode::Uninitialized;
         activeInstance = nullptr;
@@ -387,7 +400,41 @@ bool KliveTech::StartBluetooth()
     return bluetoothStarted;
 }
 
-bool KliveTech::ConnectHubToWifi()
+void KliveTech::RestartWifiJoin()
+{
+    WiFi.disconnect(false, false, 1000);
+    delay(100);
+    WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
+}
+
+void KliveTech::RejoinWifi(unsigned long now)
+{
+    if (!wifiLost)
+    {
+        // The core makes the first attempts by itself.
+        wifiLost = true;
+        wifiLostAt = now;
+        lastWifiJoin = now;
+        Serial.printf("KliveTech hub lost Wi-Fi (status %d); rejoining.\n", WiFi.status());
+        return;
+    }
+    if (now - wifiLostAt >= WifiLostRestartMs)
+    {
+        Serial.println("KliveTech hub could not rejoin Wi-Fi; restarting.");
+        Serial.flush();
+        ESP.restart();
+    }
+    if (now - lastWifiJoin >= WifiRejoinRetryMs)
+    {
+        // WiFi.reconnect() is not enough: it drops a join that is still waiting
+        // for its address, and it does not clear a stalled one.
+        lastWifiJoin = now;
+        Serial.printf("KliveTech hub still without Wi-Fi (status %d); joining again.\n", WiFi.status());
+        RestartWifiJoin();
+    }
+}
+
+void KliveTech::ConnectHubToWifi()
 {
     WiFi.mode(WIFI_STA);
     WiFi.setSleep(false);
@@ -402,9 +449,7 @@ bool KliveTech::ConnectHubToWifi()
         if (millis() - attemptStarted >= WifiConnectRetryMs)
         {
             Serial.printf("KliveTech hub still joining Wi-Fi (status %d); retrying.\n", WiFi.status());
-            WiFi.disconnect();
-            delay(100);
-            WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
+            RestartWifiJoin();
             attemptStarted = millis();
         }
         delay(100);
@@ -412,13 +457,12 @@ bool KliveTech::ConnectHubToWifi()
 
     if (WiFi.status() != WL_CONNECTED)
     {
-        Serial.printf("KliveTech hub could not connect to Wi-Fi '%s'.\n", wifiSSID.c_str());
-        return false;
+        Serial.printf("KliveTech hub could not connect to Wi-Fi '%s' yet; still trying.\n", wifiSSID.c_str());
+        return;
     }
 
     currentRelayChannel = WiFi.channel();
     Serial.printf("KliveTech hub connected to Wi-Fi on channel %u.\n", currentRelayChannel);
-    return true;
 }
 
 bool KliveTech::StartRelayRadio()
@@ -522,7 +566,7 @@ void KliveTech::CallLoop()
         PollBluetooth();
         PollRelayQueue();
 
-        if (mode == DeviceMode::Hub && webSocket != nullptr && WiFi.status() == WL_CONNECTED)
+        if (mode == DeviceMode::Hub && webSocket != nullptr && WifiReady())
         {
             webSocket->loop();
         }
@@ -551,15 +595,18 @@ void KliveTech::MaintainConnections()
 
     if (mode == DeviceMode::Hub)
     {
-        if (WiFi.status() != WL_CONNECTED)
+        if (!WifiReady())
         {
             omnipotentConnected = false;
-            if (now - lastChannelHop >= 5000)
-            {
-                lastChannelHop = now;
-                WiFi.reconnect();
-            }
+            RejoinWifi(now);
             return;
+        }
+        if (wifiLost)
+        {
+            wifiLost = false;
+            Serial.printf("KliveTech hub back on Wi-Fi after %lu s.\n", (now - wifiLostAt) / 1000);
+            // A link that outlived the gap would never report itself connected again.
+            webSocket->disconnect();
         }
 
         currentRelayChannel = WiFi.channel();

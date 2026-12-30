@@ -91,7 +91,7 @@ See [`examples/Hub/Hub.ino`](examples/Hub/Hub.ino), [`examples/RelayedGadget/Rel
 4. Install the root CA which signs the HTTPS certificate exposed by Omnipotent. TLS mode parses the supplied PEM and refuses to start when it is missing or malformed.
 5. Flash the hub, then the gadgets. The WebSocket endpoint is `wss://<host>/klivetech/hub/connect`.
 
-`CreateKliveTechHub` confirms local Wi-Fi, ESP-NOW, and client setup. The later serial message `KliveTech WebSocket connected to Omnipotent.` confirms the actual WSS upgrade; connection failures and disconnects are logged with bounded retry noise.
+`CreateKliveTechHub` confirms ESP-NOW and client setup. A hub that cannot join Wi-Fi keeps trying, and restarts itself after five minutes without it. The later serial message `KliveTech WebSocket connected to Omnipotent.` confirms the actual WSS upgrade; connection failures and disconnects are logged with bounded retry noise.
 
 For isolated local development only, `useTLS` may be set to `false` with Omnipotent's HTTP port. Do not expose that configuration to the internet.
 

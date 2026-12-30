@@ -317,6 +317,9 @@ private:
     unsigned long lastRegistration = 0;
     unsigned long lastHubSeen = 0;
     unsigned long lastChannelHop = 0;
+    bool wifiLost = false;
+    unsigned long wifiLostAt = 0;
+    unsigned long lastWifiJoin = 0;
     QueueHandle_t relayReceiveQueue = nullptr;
     QueueHandle_t streamMessageQueue = nullptr;
     SemaphoreHandle_t actionMutex = nullptr;
@@ -351,7 +354,9 @@ private:
     bool StartCallLoop();
     bool StartBluetooth();
     bool StartRelayRadio();
-    bool ConnectHubToWifi();
+    void ConnectHubToWifi();
+    void RestartWifiJoin();
+    void RejoinWifi(unsigned long now);
     bool ConfigureWebSocket();
     void MaintainConnections();
     void MaintainStreamables();
