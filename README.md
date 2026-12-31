@@ -17,7 +17,8 @@ KliveTech Hub (Wi-Fi + ESP-NOW)
 ```
 
 - Direct gadgets retain the original framed Bluetooth protocol as a fallback.
-- Hub discovery and local relay use ESP-NOW. A gadget scans Wi-Fi channels until it sees a hub with the same relay network key.
+- A hub, or a gadget that is only used through a hub, can leave Bluetooth out: put `-DKLIVETECH_NO_BLUETOOTH` in a `build_opt.h` file next to the sketch. This frees most of the memory, which such a gadget needs to take a firmware update through its hub.
+- Hub discovery and local relay use ESP-NOW. A gadget asks for a hub on each Wi-Fi channel until one with the same relay network key answers, normally within about two seconds, and then uses the channel that hub is on. It remembers that hub across restarts and calls it directly.
 - Relay packets use a truncated HMAC-SHA256 tag and support fragmented JSON messages up to 8 KiB.
 - The hub uses WSS with CA validation and a separate Omnipotent access token.
 - Omnipotent treats relayed gadgets like direct gadgets, so actions, Streamables, media frames, and over-the-air firmware updates use the same API for both connection types.
@@ -91,7 +92,7 @@ See [`examples/Hub/Hub.ino`](examples/Hub/Hub.ino), [`examples/RelayedGadget/Rel
 4. Install the root CA which signs the HTTPS certificate exposed by Omnipotent. TLS mode parses the supplied PEM and refuses to start when it is missing or malformed.
 5. Flash the hub, then the gadgets. The WebSocket endpoint is `wss://<host>/klivetech/hub/connect`.
 
-`CreateKliveTechHub` confirms ESP-NOW and client setup. A hub that cannot join Wi-Fi keeps trying, and restarts itself after five minutes without it. The later serial message `KliveTech WebSocket connected to Omnipotent.` confirms the actual WSS upgrade; connection failures and disconnects are logged with bounded retry noise.
+`CreateKliveTechHub` confirms ESP-NOW and client setup. A hub that loses Wi-Fi tries to rejoin and restarts itself after 40 seconds without it. It also restarts after two minutes on Wi-Fi without reaching Omnipotent. It pings the router once a second and restarts when 12 of the last 30 pings are lost, but waits longer each time if restarting does not help. The later serial message `KliveTech WebSocket connected to Omnipotent.` confirms the actual WSS upgrade; connection failures and disconnects are logged with bounded retry noise.
 
 For isolated local development only, `useTLS` may be set to `false` with Omnipotent's HTTP port. Do not expose that configuration to the internet.
 
@@ -202,7 +203,7 @@ All Streamables HTTP and WebSocket routes require an authenticated profile with 
 - Binary MIME types may contain at most 96 characters; use registered media types such as `image/jpeg` or `application/octet-stream`.
 - The local outbound Streamable queue holds eight messages. It is deliberately bounded so an unavailable hub or Omnipotent instance cannot consume all ESP32 memory.
 - Only one binary frame is staged by the gadget at a time. The library copies the complete frame into ESP32 heap before returning `true`, so choose frame sizes which leave enough RAM for the application and radio stacks. Retry later if another frame is still pending.
-- The underlying ESP-NOW relay accepts logical JSON messages up to 8 KiB, using 184-byte authenticated radio fragments. A missing fragment causes that logical message to be discarded; live publishers must tolerate dropped samples or frames.
+- The underlying ESP-NOW relay accepts logical JSON messages up to 8 KiB, using 184-byte authenticated radio fragments. When both ends run 2.3.5 or later, a fragment that was not received is sent again for up to 0.6 seconds and repeats are ignored. A fragment that is still missing causes that logical message to be discarded; live publishers must tolerate dropped samples or frames.
 - Binary publication is a sequence of independent frames, not an unbounded byte socket. Repeated JPEG frames can provide a low-rate camera preview, but ESP-NOW is not suitable for high-bitrate or lossless video. Reduce JPEG resolution, quality, and frame rate, and always honor a `false` publication result.
 - Commands, OTA traffic, and hub connectivity share the same radios. Sustained media publication should leave capacity for control traffic.
 

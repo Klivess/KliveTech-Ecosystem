@@ -3,10 +3,27 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
+// Hubs do not use Bluetooth. Defining this, for example with
+// -DKLIVETECH_NO_BLUETOOTH in the sketch's build_opt.h, leaves it out and makes
+// the firmware much smaller. Gadgets built this way only work through a hub.
+#ifndef KLIVETECH_NO_BLUETOOTH
 #include <BluetoothSerial.h>
+#else
+class BluetoothSerial
+{
+public:
+    bool begin(const char *) { return false; }
+    bool hasClient() { return false; }
+    int available() { return 0; }
+    int read() { return -1; }
+    template <typename Text>
+    size_t print(const Text &) { return 0; }
+};
+#endif
 #include <WiFi.h>
 #include <WebSocketsClient.h>
 #include <esp_arduino_version.h>
+#include <esp_idf_version.h>
 #include <esp_now.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -173,6 +190,17 @@ private:
     static constexpr unsigned long HubBeaconIntervalMs = 2000;
     static constexpr unsigned long LeafRegistrationIntervalMs = 5000;
     static constexpr unsigned long PeerTimeoutMs = 15000;
+    static constexpr unsigned long RegistrationRetryMs = 1000;
+    static constexpr uint8_t RegistrationFailureLimit = 3;
+    static constexpr unsigned long HubProbeWaitMs = 80;
+    static constexpr unsigned long HubListenMs = 2100;
+    static constexpr unsigned long HubSilenceLimitMs = 60000;
+    static constexpr unsigned long RelaySendTimeoutMs = 150;
+    static constexpr unsigned long RelayResendWindowMs = 600;
+    static constexpr unsigned long RelayRepeatWindowMs = 5000;
+    static constexpr uint8_t RelayChannelCount = 13;
+    static constexpr uint8_t RelayDetailsMark = 0x4B;
+    static constexpr uint8_t RelayDetailsVersion = 1;
 
     enum class DeviceMode : uint8_t
     {
@@ -185,7 +213,15 @@ private:
     {
         Beacon = 1,
         Registration = 2,
-        Data = 3
+        Data = 3,
+        Probe = 4
+    };
+
+    enum class RelayDelivery : uint8_t
+    {
+        NotSent,
+        Unconfirmed,
+        Delivered
     };
 
     enum class ResponseTransport : uint8_t
@@ -275,6 +311,14 @@ private:
         String deviceID;
         String name;
         unsigned long lastSeen = 0;
+        bool ignoresRepeats = false;
+    };
+
+    struct CompletedRelayMessage
+    {
+        uint8_t sourceAddress[6] = {0};
+        uint32_t messageID = 0;
+        unsigned long completedAt = 0;
     };
 
     struct RelayAssembly
@@ -317,9 +361,30 @@ private:
     unsigned long lastRegistration = 0;
     unsigned long lastHubSeen = 0;
     unsigned long lastChannelHop = 0;
+    unsigned long searchWaitMs = 0;
+    uint8_t searchStep = 0;
+    uint8_t searchListenOffset = 0;
+    uint8_t lastHubChannel = 1;
+    uint8_t knownHubAddress[6] = {0};
+    bool knowsHub = false;
+    unsigned long lastHubMessage = 0;
+    uint8_t failedRegistrations = 0;
+    bool hubIgnoresRepeats = false;
+    CompletedRelayMessage completedRelayMessages[16];
+    size_t nextCompletedRelayMessage = 0;
+    SemaphoreHandle_t relaySendMutex = nullptr;
+    SemaphoreHandle_t relaySentSignal = nullptr;
+    std::atomic<uint32_t> relaySendsFinished{0};
+    std::atomic<bool> relayLastDelivered{false};
     bool wifiLost = false;
     unsigned long wifiLostAt = 0;
     unsigned long lastWifiJoin = 0;
+    unsigned long lastOmnipotentLink = 0;
+    void *linkCheck = nullptr;
+    std::atomic<uint32_t> linkMisses{0};
+    std::atomic<uint32_t> linkResults{0};
+    std::atomic<uint32_t> linkAnswers{0};
+    volatile uint8_t wifiDropReason = 0;
     QueueHandle_t relayReceiveQueue = nullptr;
     QueueHandle_t streamMessageQueue = nullptr;
     SemaphoreHandle_t actionMutex = nullptr;
@@ -356,7 +421,11 @@ private:
     bool StartRelayRadio();
     void ConnectHubToWifi();
     void RestartWifiJoin();
+    void CheckHubLink(unsigned long now);
+    void LinkCheckFinished(bool answered);
     void RejoinWifi(unsigned long now);
+    const char *WifiDropReason() const;
+    void PrintWifiAccessPoint() const;
     bool ConfigureWebSocket();
     void MaintainConnections();
     void MaintainStreamables();
@@ -387,8 +456,20 @@ private:
         const uint8_t *relayDestination,
         const String &sourceDeviceID);
     bool SendRelayMessage(const uint8_t destination[6], const String &message);
-    bool SendRelayPacket(const uint8_t destination[6], RelayPacket &packet);
-    void SendBeacon();
+    bool SendRelayPacket(const uint8_t destination[6], RelayPacket &packet, bool resend = false);
+    RelayDelivery SendRelayFrame(const uint8_t destination[6], const RelayPacket &packet);
+    void RelaySendFinished(bool delivered);
+    void PrepareRelayAnnouncement(RelayPacket &packet, RelayPacketKind kind) const;
+    static uint8_t AnnouncedRelayChannel(const RelayPacket &packet);
+    void SetRelayChannel(uint8_t channel);
+    void SearchForHub(unsigned long now);
+    void JoinHub(const uint8_t address[6], uint8_t announcedChannel);
+    void LoadKnownHub();
+    void SaveKnownHub();
+    bool ChooseHubChannel();
+    bool WasRelayMessageCompleted(const uint8_t sourceAddress[6], uint32_t messageID) const;
+    void RememberRelayMessage(const uint8_t sourceAddress[6], uint32_t messageID);
+    void SendBeacon(const uint8_t *destination = nullptr);
     void SendRegistration();
     void SendInventory();
     void SendPresence(const RelayPeer &peer, bool isConnected);
@@ -425,7 +506,6 @@ private:
     void RemoveStalePeers();
     void AddEspNowPeer(const uint8_t address[6]);
     void EnsureBroadcastPeer();
-    void HopRelayChannel();
     void ClearStaleAssemblies();
     RelayAssembly *FindOrCreateAssembly(const uint8_t sourceAddress[6], const RelayPacket &packet);
     RelayPeer *FindRelayPeerByRadioAddress(const uint8_t address[6]);
@@ -443,6 +523,11 @@ private:
     static void EspNowReceive(const esp_now_recv_info_t *info, const uint8_t *data, int length);
 #else
     static void EspNowReceive(const uint8_t *sourceAddress, const uint8_t *data, int length);
+#endif
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
+    static void EspNowSent(const esp_now_send_info_t *info, esp_now_send_status_t status);
+#else
+    static void EspNowSent(const uint8_t *address, esp_now_send_status_t status);
 #endif
 };
 

@@ -8,9 +8,11 @@
 #include <esp_mac.h>
 #include <esp_system.h>
 #include <esp_wifi.h>
+#include <ping/ping_sock.h>
 #include <mbedtls/base64.h>
 #include <mbedtls/md.h>
 #include <mbedtls/x509_crt.h>
+#include <Preferences.h>
 #include <Update.h>
 
 KliveTech *KliveTech::activeInstance = nullptr;
@@ -25,7 +27,21 @@ constexpr unsigned long WifiConnectTimeoutMs = 45000;
 constexpr unsigned long WifiConnectRetryMs = 10000;
 // Long enough for a whole join: scan, sign-in and address took up to 7 s.
 constexpr unsigned long WifiRejoinRetryMs = 20000;
-constexpr unsigned long WifiLostRestartMs = 300000;
+// Once the radio goes bad, joining again fails every time and only a restart
+// helps, so there is no point in waiting for more than one more try.
+constexpr unsigned long WifiLostRestartMs = 40000;
+constexpr unsigned long OmnipotentLostRestartMs = 120000;
+// A healthy radio misses about 1 ping in 20 to the router and a bad one more
+// than 1 in 3, for as long as the hub keeps running.
+constexpr int LinkCheckWindow = 30;
+constexpr int LinkCheckMissLimit = 12;
+constexpr unsigned long LinkCheckMinimumUptimeMs = 90000;
+constexpr unsigned long LinkCheckHealthyUptimeMs = 300000;
+constexpr uint32_t LinkRestartMark = 0x4B544C52;
+
+// Survive a restart, so a hub whose surroundings are bad does not keep restarting.
+RTC_NOINIT_ATTR uint32_t linkRestartMark;
+RTC_NOINIT_ATTR uint32_t quickLinkRestarts;
 
 // The core can leave its status at "connected" when the router expires the
 // hub's session, so the address is checked too.
@@ -249,7 +265,12 @@ bool KliveTech::CreateKliveTechGadget(const char *name)
         return false;
     }
 
-    if (!StartBluetooth())
+#ifdef KLIVETECH_NO_BLUETOOTH
+    const bool reachable = !relayNetworkKey.isEmpty();
+#else
+    const bool reachable = StartBluetooth();
+#endif
+    if (!reachable)
     {
         mode = DeviceMode::Uninitialized;
         activeInstance = nullptr;
@@ -407,6 +428,66 @@ void KliveTech::RestartWifiJoin()
     WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
 }
 
+// Pings the router once a second and restarts the hub when too few come back.
+void KliveTech::CheckHubLink(unsigned long now)
+{
+    if (linkCheck == nullptr)
+    {
+        const IPAddress router = WiFi.gatewayIP();
+        if (router == IPAddress())
+        {
+            return;
+        }
+        if (linkRestartMark != LinkRestartMark || quickLinkRestarts > 2)
+        {
+            linkRestartMark = LinkRestartMark;
+            quickLinkRestarts = 0;
+        }
+        esp_ping_config_t config = ESP_PING_DEFAULT_CONFIG();
+        config.target_addr.type = IPADDR_TYPE_V4;
+        config.target_addr.u_addr.ip4.addr = static_cast<uint32_t>(router);
+        config.count = ESP_PING_COUNT_INFINITE;
+        config.interval_ms = 1000;
+        config.timeout_ms = 900;
+        esp_ping_callbacks_t callbacks{};
+        callbacks.cb_args = this;
+        callbacks.on_ping_success = [](esp_ping_handle_t, void *hub)
+        { static_cast<KliveTech *>(hub)->LinkCheckFinished(true); };
+        callbacks.on_ping_timeout = [](esp_ping_handle_t, void *hub)
+        { static_cast<KliveTech *>(hub)->LinkCheckFinished(false); };
+        esp_ping_handle_t session = nullptr;
+        if (esp_ping_new_session(&config, &callbacks, &session) == ESP_OK)
+        {
+            linkCheck = session;
+            esp_ping_start(session);
+        }
+        return;
+    }
+
+    // A router that never answers pings says nothing about the radio.
+    const int misses = __builtin_popcount(linkMisses & ((1UL << LinkCheckWindow) - 1));
+    if (linkResults < LinkCheckWindow || linkAnswers < LinkCheckWindow / 3 || misses < LinkCheckMissLimit ||
+        firmwareUpdateActive || now < (LinkCheckMinimumUptimeMs << quickLinkRestarts))
+    {
+        return;
+    }
+    quickLinkRestarts = now < LinkCheckHealthyUptimeMs ? std::min<uint32_t>(quickLinkRestarts + 1, 2) : 0;
+    Serial.printf("KliveTech hub missed %d of its last %d pings to the router; restarting its radio.\n",
+                  misses, LinkCheckWindow);
+    Serial.flush();
+    ESP.restart();
+}
+
+void KliveTech::LinkCheckFinished(bool answered)
+{
+    linkMisses = (linkMisses << 1) | (answered ? 0 : 1);
+    ++linkResults;
+    if (answered)
+    {
+        ++linkAnswers;
+    }
+}
+
 void KliveTech::RejoinWifi(unsigned long now)
 {
     if (!wifiLost)
@@ -415,7 +496,7 @@ void KliveTech::RejoinWifi(unsigned long now)
         wifiLost = true;
         wifiLostAt = now;
         lastWifiJoin = now;
-        Serial.printf("KliveTech hub lost Wi-Fi (status %d); rejoining.\n", WiFi.status());
+        Serial.printf("KliveTech hub lost Wi-Fi (%s); rejoining.\n", WifiDropReason());
         return;
     }
     if (now - wifiLostAt >= WifiLostRestartMs)
@@ -429,15 +510,35 @@ void KliveTech::RejoinWifi(unsigned long now)
         // WiFi.reconnect() is not enough: it drops a join that is still waiting
         // for its address, and it does not clear a stalled one.
         lastWifiJoin = now;
-        Serial.printf("KliveTech hub still without Wi-Fi (status %d); joining again.\n", WiFi.status());
+        Serial.printf("KliveTech hub still without Wi-Fi (%s); joining again.\n", WifiDropReason());
         RestartWifiJoin();
     }
 }
 
+const char *KliveTech::WifiDropReason() const
+{
+    return wifiDropReason == 0
+        ? "no answer yet"
+        : WiFi.STA.disconnectReasonName(static_cast<wifi_err_reason_t>(wifiDropReason));
+}
+
+void KliveTech::PrintWifiAccessPoint() const
+{
+    Serial.printf("KliveTech hub is on access point %s, channel %d, signal %d dBm.\n",
+                  WiFi.BSSIDstr().c_str(), static_cast<int>(WiFi.channel()), static_cast<int>(WiFi.RSSI()));
+}
+
 void KliveTech::ConnectHubToWifi()
 {
+    WiFi.onEvent([this](arduino_event_id_t, arduino_event_info_t info)
+                 { wifiDropReason = info.wifi_sta_disconnected.reason; },
+                 ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
     WiFi.mode(WIFI_STA);
     WiFi.setSleep(false);
+    // Several access points can share the network's name, and the default is to
+    // join the first one heard, however weak it is.
+    WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
     WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
 
     // A single association attempt can stall, for example when the access point
@@ -448,7 +549,7 @@ void KliveTech::ConnectHubToWifi()
     {
         if (millis() - attemptStarted >= WifiConnectRetryMs)
         {
-            Serial.printf("KliveTech hub still joining Wi-Fi (status %d); retrying.\n", WiFi.status());
+            Serial.printf("KliveTech hub still joining Wi-Fi (%s); retrying.\n", WifiDropReason());
             RestartWifiJoin();
             attemptStarted = millis();
         }
@@ -463,6 +564,7 @@ void KliveTech::ConnectHubToWifi()
 
     currentRelayChannel = WiFi.channel();
     Serial.printf("KliveTech hub connected to Wi-Fi on channel %u.\n", currentRelayChannel);
+    PrintWifiAccessPoint();
 }
 
 bool KliveTech::StartRelayRadio()
@@ -476,8 +578,8 @@ bool KliveTech::StartRelayRadio()
     {
         WiFi.mode(WIFI_STA);
         WiFi.disconnect(false, false);
-        currentRelayChannel = 1;
-        esp_wifi_set_channel(currentRelayChannel, WIFI_SECOND_CHAN_NONE);
+        LoadKnownHub();
+        SetRelayChannel(lastHubChannel);
     }
 
     if (esp_now_init() != ESP_OK)
@@ -493,7 +595,15 @@ bool KliveTech::StartRelayRadio()
         return false;
     }
 
-    if (esp_now_register_recv_cb(EspNowReceive) != ESP_OK)
+    relaySendMutex = xSemaphoreCreateMutex();
+    relaySentSignal = xSemaphoreCreateBinary();
+    // Starts anywhere, so a restarted gadget's first messages are not taken for
+    // repeats of the ones it sent before.
+    nextRelayMessageID = esp_random();
+
+    if (relaySendMutex == nullptr || relaySentSignal == nullptr ||
+        esp_now_register_send_cb(EspNowSent) != ESP_OK ||
+        esp_now_register_recv_cb(EspNowReceive) != ESP_OK)
     {
         vQueueDelete(relayReceiveQueue);
         relayReceiveQueue = nullptr;
@@ -605,10 +715,25 @@ void KliveTech::MaintainConnections()
         {
             wifiLost = false;
             Serial.printf("KliveTech hub back on Wi-Fi after %lu s.\n", (now - wifiLostAt) / 1000);
+            PrintWifiAccessPoint();
+            linkMisses = 0;
+            linkResults = 0;
             // A link that outlived the gap would never report itself connected again.
             webSocket->disconnect();
         }
 
+        if (omnipotentConnected)
+        {
+            lastOmnipotentLink = now;
+        }
+        else if (now - lastOmnipotentLink >= OmnipotentLostRestartMs)
+        {
+            Serial.println("KliveTech hub is on Wi-Fi but cannot reach Omnipotent; restarting.");
+            Serial.flush();
+            ESP.restart();
+        }
+
+        CheckHubLink(now);
         currentRelayChannel = WiFi.channel();
         if (now - lastHubBeacon >= HubBeaconIntervalMs)
         {
@@ -619,22 +744,34 @@ void KliveTech::MaintainConnections()
         return;
     }
 
-    if (connectedToHub && now - lastHubSeen > PeerTimeoutMs)
+    if (!connectedToHub)
     {
-        connectedToHub = false;
-        memset(currentHubAddress, 0, sizeof(currentHubAddress));
+        SearchForHub(now);
+        return;
     }
 
-    if (connectedToHub)
+    // The radio confirms a packet even when the hub behind it cannot use it, for
+    // example after its relay key changed.
+    const bool hubSilent = now - lastHubMessage > HubSilenceLimitMs;
+    if (hubSilent)
     {
-        if (now - lastRegistration >= LeafRegistrationIntervalMs)
-        {
-            SendRegistration();
-        }
+        knowsHub = false;
     }
-    else if (now - lastChannelHop >= 300)
+    bool hubLost = hubSilent || now - lastHubSeen > PeerTimeoutMs;
+    if (!hubLost && now - lastRegistration >=
+                        (failedRegistrations == 0 ? LeafRegistrationIntervalMs : RegistrationRetryMs))
     {
-        HopRelayChannel();
+        SendRegistration();
+        // The hub follows its access point, so it may have changed channel.
+        hubLost = failedRegistrations >= RegistrationFailureLimit && !ChooseHubChannel();
+    }
+    if (hubLost)
+    {
+        Serial.println("KliveTech gadget lost its hub; searching.");
+        connectedToHub = false;
+        memset(currentHubAddress, 0, sizeof(currentHubAddress));
+        searchStep = 0;
+        searchWaitMs = 0;
     }
 }
 
@@ -728,14 +865,30 @@ void KliveTech::ProcessRelayPacket(const QueuedRelayPacket &queuedPacket)
             return;
         }
 
-        bool newlyConnected = !connectedToHub;
-        memcpy(currentHubAddress, queuedPacket.sourceAddress, sizeof(currentHubAddress));
-        connectedToHub = true;
         lastHubSeen = millis();
-        AddEspNowPeer(currentHubAddress);
-        if (newlyConnected)
+        lastHubMessage = lastHubSeen;
+
+        // A hub close by is heard on the channels next to its own as well.
+        const uint8_t hubChannel = AnnouncedRelayChannel(packet);
+        hubIgnoresRepeats = hubChannel != 0;
+        if (hubChannel != 0 && hubChannel != currentRelayChannel)
         {
-            SendRegistration();
+            Serial.printf("KliveTech gadget heard its hub on channel %u; moving to the hub's channel %u.\n",
+                          currentRelayChannel, hubChannel);
+            SetRelayChannel(hubChannel);
+        }
+        if (!connectedToHub)
+        {
+            JoinHub(queuedPacket.sourceAddress, hubChannel);
+        }
+        return;
+    }
+
+    if (kind == RelayPacketKind::Probe)
+    {
+        if (mode == DeviceMode::Hub && WifiReady())
+        {
+            SendBeacon(queuedPacket.sourceAddress);
         }
         return;
     }
@@ -754,6 +907,11 @@ void KliveTech::ProcessRelayPacket(const QueuedRelayPacket &queuedPacket)
     }
 
     if (mode == DeviceMode::Gadget && !AddressesEqual(currentHubAddress, queuedPacket.sourceAddress))
+    {
+        return;
+    }
+
+    if (WasRelayMessageCompleted(queuedPacket.sourceAddress, packet.messageID))
     {
         return;
     }
@@ -796,6 +954,7 @@ void KliveTech::ProcessRelayPacket(const QueuedRelayPacket &queuedPacket)
     memcpy(sourceAddress, assembly->sourceAddress, sizeof(sourceAddress));
     size_t assemblyIndex = static_cast<size_t>(assembly - relayAssemblies.data());
     relayAssemblies.erase(relayAssemblies.begin() + assemblyIndex);
+    RememberRelayMessage(sourceAddress, packet.messageID);
 
     if (!completed.isEmpty())
     {
@@ -827,6 +986,7 @@ void KliveTech::ProcessCompletedRelayMessage(const uint8_t sourceAddress[6], con
     }
 
     lastHubSeen = millis();
+    lastHubMessage = lastHubSeen;
     ProcessCommand(message, ResponseTransport::Relay, currentHubAddress, deviceID);
 }
 
@@ -1395,6 +1555,9 @@ bool KliveTech::SendRelayMessage(const uint8_t destination[6], const String &mes
     }
 
     AddEspNowPeer(destination);
+    // Libraries before 2.3.5 would act twice on a message that arrives twice.
+    const RelayPeer *peer = mode == DeviceMode::Hub ? FindRelayPeerByRadioAddress(destination) : nullptr;
+    const bool resend = mode == DeviceMode::Hub ? peer != nullptr && peer->ignoresRepeats : hubIgnoresRepeats;
     uint32_t messageID = ++nextRelayMessageID;
     if (messageID == 0)
     {
@@ -1421,7 +1584,7 @@ bool KliveTech::SendRelayMessage(const uint8_t destination[6], const String &mes
         memcpy(packet.senderID, senderID, sizeof(packet.senderID));
         strncpy(packet.senderName, gadgetName.c_str(), sizeof(packet.senderName) - 1);
         memcpy(packet.payload, message.c_str() + offset, length);
-        if (!SendRelayPacket(destination, packet))
+        if (!SendRelayPacket(destination, packet, resend))
         {
             return false;
         }
@@ -1430,34 +1593,108 @@ bool KliveTech::SendRelayMessage(const uint8_t destination[6], const String &mes
     return true;
 }
 
-bool KliveTech::SendRelayPacket(const uint8_t destination[6], RelayPacket &packet)
+// Sends one packet, again if it was not received and resend is set. Without
+// resend, true only means that the packet went out.
+bool KliveTech::SendRelayPacket(const uint8_t destination[6], RelayPacket &packet, bool resend)
 {
     packet.networkHash = RelayNetworkHash();
     SignRelayPacket(packet);
-    for (int attempt = 0; attempt < 3; ++attempt)
+    const unsigned long started = millis();
+    unsigned long pause = 5;
+    for (int attempt = 1;; ++attempt)
     {
-        if (esp_now_send(destination, reinterpret_cast<const uint8_t *>(&packet), sizeof(packet)) == ESP_OK)
+        const RelayDelivery delivery = SendRelayFrame(destination, packet);
+        if (delivery == RelayDelivery::Delivered ||
+            (delivery == RelayDelivery::Unconfirmed && !resend))
         {
             return true;
         }
-        delay(5);
+        if (resend ? millis() - started >= RelayResendWindowMs : attempt >= 3)
+        {
+            return false;
+        }
+        delay(pause);
+        pause = std::min(pause * 2, 40UL);
     }
-    return false;
 }
 
-void KliveTech::SendBeacon()
+// Waits for the radio's report, so only one packet is ever on its way.
+KliveTech::RelayDelivery KliveTech::SendRelayFrame(const uint8_t destination[6], const RelayPacket &packet)
 {
-    RelayPacket packet{};
+    xSemaphoreTake(relaySendMutex, portMAX_DELAY);
+    xSemaphoreTake(relaySentSignal, 0);
+    const uint32_t finishedBefore = relaySendsFinished;
+    RelayDelivery delivery = RelayDelivery::NotSent;
+    if (esp_now_send(destination, reinterpret_cast<const uint8_t *>(&packet), sizeof(packet)) == ESP_OK)
+    {
+        const unsigned long started = millis();
+        while (relaySendsFinished == finishedBefore && millis() - started < RelaySendTimeoutMs)
+        {
+            xSemaphoreTake(relaySentSignal, pdMS_TO_TICKS(10));
+        }
+        delivery = relaySendsFinished != finishedBefore && relayLastDelivered
+                       ? RelayDelivery::Delivered
+                       : RelayDelivery::Unconfirmed;
+    }
+    xSemaphoreGive(relaySendMutex);
+    return delivery;
+}
+
+void KliveTech::RelaySendFinished(bool delivered)
+{
+    relayLastDelivered = delivered;
+    ++relaySendsFinished;
+    if (relaySentSignal != nullptr)
+    {
+        xSemaphoreGive(relaySentSignal);
+    }
+}
+
+// Older libraries ignore the payload of these packets, so it can say more: that
+// this device ignores repeated messages, and which channel it is on.
+void KliveTech::PrepareRelayAnnouncement(RelayPacket &packet, RelayPacketKind kind) const
+{
     packet.magic = RelayMagic;
     packet.version = RelayProtocolVersion;
-    packet.kind = static_cast<uint8_t>(RelayPacketKind::Beacon);
+    packet.kind = static_cast<uint8_t>(kind);
     packet.fragmentCount = 1;
     uint8_t senderID[6] = {0};
     IDToMac(deviceID, senderID);
     memcpy(packet.senderID, senderID, sizeof(packet.senderID));
     strncpy(packet.senderName, gadgetName.c_str(), sizeof(packet.senderName) - 1);
-    EnsureBroadcastPeer();
-    SendRelayPacket(BroadcastAddress, packet);
+    packet.payloadLength = 3;
+    packet.payload[0] = RelayDetailsMark;
+    packet.payload[1] = RelayDetailsVersion;
+    packet.payload[2] = currentRelayChannel;
+}
+
+// The sender's channel, or 0 if its library is older than 2.3.5.
+uint8_t KliveTech::AnnouncedRelayChannel(const RelayPacket &packet)
+{
+    return packet.payloadLength >= 3 && packet.payload[0] == RelayDetailsMark && packet.payload[1] >= 1 &&
+                   packet.payload[2] >= 1 && packet.payload[2] <= RelayChannelCount
+               ? packet.payload[2]
+               : 0;
+}
+
+void KliveTech::SendBeacon(const uint8_t *destination)
+{
+    currentRelayChannel = WiFi.channel();
+    RelayPacket packet{};
+    PrepareRelayAnnouncement(packet, RelayPacketKind::Beacon);
+    if (destination == nullptr)
+    {
+        EnsureBroadcastPeer();
+        SendRelayPacket(BroadcastAddress, packet);
+        return;
+    }
+    const bool alreadyPeer = esp_now_is_peer_exist(destination);
+    AddEspNowPeer(destination);
+    SendRelayPacket(destination, packet);
+    if (!alreadyPeer)
+    {
+        esp_now_del_peer(destination);
+    }
 }
 
 void KliveTech::SendRegistration()
@@ -1467,17 +1704,202 @@ void KliveTech::SendRegistration()
         return;
     }
     RelayPacket packet{};
-    packet.magic = RelayMagic;
-    packet.version = RelayProtocolVersion;
-    packet.kind = static_cast<uint8_t>(RelayPacketKind::Registration);
-    packet.fragmentCount = 1;
-    uint8_t senderID[6] = {0};
-    IDToMac(deviceID, senderID);
-    memcpy(packet.senderID, senderID, sizeof(packet.senderID));
-    strncpy(packet.senderName, gadgetName.c_str(), sizeof(packet.senderName) - 1);
+    PrepareRelayAnnouncement(packet, RelayPacketKind::Registration);
     AddEspNowPeer(currentHubAddress);
-    SendRelayPacket(currentHubAddress, packet);
+    const bool delivered = SendRelayPacket(currentHubAddress, packet, true);
     lastRegistration = millis();
+    if (delivered)
+    {
+        lastHubSeen = lastRegistration;
+        failedRegistrations = 0;
+    }
+    else if (failedRegistrations < UINT8_MAX)
+    {
+        ++failedRegistrations;
+    }
+}
+
+void KliveTech::SetRelayChannel(uint8_t channel)
+{
+    currentRelayChannel = channel;
+    esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
+}
+
+// Asks for a hub on each channel in turn, starting with the last one that had a
+// hub. The hub it used before is also called directly, because a radio confirms
+// such a packet by itself, whatever library it runs. Hubs before 2.3.5 do not
+// answer the general question, so every round ends by listening on one channel
+// for longer than the gap between beacons.
+void KliveTech::SearchForHub(unsigned long now)
+{
+    if (now - lastChannelHop < searchWaitMs)
+    {
+        return;
+    }
+
+    // Every channel is asked twice.
+    const uint8_t step = searchStep / 2;
+    if (step <= RelayChannelCount)
+    {
+        ++searchStep;
+        searchWaitMs = HubProbeWaitMs;
+        SetRelayChannel(step == 0 ? lastHubChannel : step);
+    }
+    else
+    {
+        searchStep = 0;
+        searchWaitMs = HubListenMs;
+        SetRelayChannel((lastHubChannel - 1 + searchListenOffset) % RelayChannelCount + 1);
+        searchListenOffset = (searchListenOffset + 1) % RelayChannelCount;
+    }
+    RelayPacket packet{};
+    PrepareRelayAnnouncement(packet, RelayPacketKind::Probe);
+    EnsureBroadcastPeer();
+    SendRelayPacket(BroadcastAddress, packet);
+    if (knowsHub && searchStep % 2 == 1)
+    {
+        AddEspNowPeer(knownHubAddress);
+        if (SendRelayFrame(knownHubAddress, packet) == RelayDelivery::Delivered)
+        {
+            lastHubSeen = millis();
+            lastHubMessage = lastHubSeen;
+            JoinHub(knownHubAddress, 0);
+        }
+    }
+    lastChannelHop = millis();
+}
+
+void KliveTech::JoinHub(const uint8_t address[6], uint8_t announcedChannel)
+{
+    uint8_t hubAddress[6];
+    memcpy(hubAddress, address, sizeof(hubAddress));
+    memcpy(currentHubAddress, hubAddress, sizeof(currentHubAddress));
+    AddEspNowPeer(currentHubAddress);
+    connectedToHub = true;
+    failedRegistrations = 0;
+    if (announcedChannel == 0)
+    {
+        ChooseHubChannel();
+    }
+    if (!knowsHub || lastHubChannel != currentRelayChannel ||
+        !AddressesEqual(knownHubAddress, currentHubAddress))
+    {
+        lastHubChannel = currentRelayChannel;
+        memcpy(knownHubAddress, currentHubAddress, sizeof(knownHubAddress));
+        knowsHub = true;
+        SaveKnownHub();
+    }
+    Serial.printf("KliveTech gadget found its hub on channel %u.\n", currentRelayChannel);
+    SendRegistration();
+}
+
+// Kept across restarts, so a gadget finds its hub again straight away.
+void KliveTech::LoadKnownHub()
+{
+    uint8_t saved[7] = {0};
+    Preferences storage;
+    if (!storage.begin("klivetech", true))
+    {
+        return;
+    }
+    if (storage.getBytes("hub", saved, sizeof(saved)) == sizeof(saved) &&
+        saved[6] >= 1 && saved[6] <= RelayChannelCount)
+    {
+        memcpy(knownHubAddress, saved, sizeof(knownHubAddress));
+        lastHubChannel = saved[6];
+        knowsHub = true;
+    }
+    storage.end();
+}
+
+void KliveTech::SaveKnownHub()
+{
+    uint8_t saved[7];
+    memcpy(saved, knownHubAddress, sizeof(knownHubAddress));
+    saved[6] = lastHubChannel;
+    uint8_t stored[7] = {0};
+    Preferences storage;
+    if (!storage.begin("klivetech", false))
+    {
+        return;
+    }
+    if (storage.getBytes("hub", stored, sizeof(stored)) != sizeof(stored) ||
+        memcmp(stored, saved, sizeof(saved)) != 0)
+    {
+        storage.putBytes("hub", saved, sizeof(saved));
+    }
+    storage.end();
+}
+
+// Times packets to the hub on this channel and its neighbours. The radio repeats
+// a packet by itself until it is received, so the hub's own channel is the
+// quickest. False if the hub received nothing on any of them.
+bool KliveTech::ChooseHubChannel()
+{
+    constexpr int Reach = 4;
+    constexpr int Packets = 16;
+    constexpr int FailureLimit = 3;
+    const uint8_t startChannel = currentRelayChannel;
+    uint8_t bestChannel = 0;
+    unsigned long bestTime = 0;
+    // The receiver drops these at the first check.
+    const RelayPacket packet{};
+    AddEspNowPeer(currentHubAddress);
+
+    Serial.printf("KliveTech gadget is timing its hub from channel %u:", startChannel);
+    for (int channel = std::max(1, startChannel - Reach);
+         channel <= std::min<int>(RelayChannelCount, startChannel + Reach);
+         ++channel)
+    {
+        SetRelayChannel(static_cast<uint8_t>(channel));
+        int delivered = 0;
+        int failed = 0;
+        const unsigned long started = micros();
+        while (delivered + failed < Packets && failed < FailureLimit)
+        {
+            SendRelayFrame(currentHubAddress, packet) == RelayDelivery::Delivered ? ++delivered : ++failed;
+        }
+        const unsigned long timePerDelivery = delivered == 0 ? 0 : (micros() - started) / delivered;
+        Serial.printf(" %d=%d/%d,%luus", channel, delivered, delivered + failed, timePerDelivery);
+        if (delivered > 0 && (bestChannel == 0 || timePerDelivery < bestTime))
+        {
+            bestChannel = static_cast<uint8_t>(channel);
+            bestTime = timePerDelivery;
+        }
+    }
+    Serial.println();
+    SetRelayChannel(bestChannel == 0 ? startChannel : bestChannel);
+    if (bestChannel == 0)
+    {
+        return false;
+    }
+    lastHubSeen = millis();
+    failedRegistrations = 0;
+    return true;
+}
+
+bool KliveTech::WasRelayMessageCompleted(const uint8_t sourceAddress[6], uint32_t messageID) const
+{
+    for (const CompletedRelayMessage &message : completedRelayMessages)
+    {
+        if (message.completedAt != 0 && message.messageID == messageID &&
+            millis() - message.completedAt < RelayRepeatWindowMs &&
+            AddressesEqual(message.sourceAddress, sourceAddress))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void KliveTech::RememberRelayMessage(const uint8_t sourceAddress[6], uint32_t messageID)
+{
+    CompletedRelayMessage &message = completedRelayMessages[nextCompletedRelayMessage];
+    memcpy(message.sourceAddress, sourceAddress, sizeof(message.sourceAddress));
+    message.messageID = messageID;
+    message.completedAt = millis();
+    nextCompletedRelayMessage = (nextCompletedRelayMessage + 1) %
+                                (sizeof(completedRelayMessages) / sizeof(completedRelayMessages[0]));
 }
 
 void KliveTech::UpsertRelayPeer(const uint8_t radioAddress[6], const RelayPacket &packet)
@@ -1502,6 +1924,7 @@ void KliveTech::UpsertRelayPeer(const uint8_t radioAddress[6], const RelayPacket
     memcpy(safeName, packet.senderName, sizeof(packet.senderName));
     peer->name = String(safeName);
     peer->lastSeen = millis();
+    peer->ignoresRepeats = AnnouncedRelayChannel(packet) != 0;
     connectedGadgetCount = relayPeers.size();
 
     // Reaffirm presence on every registration so Omnipotent can recover a
@@ -2377,13 +2800,6 @@ void KliveTech::EnsureBroadcastPeer()
     AddEspNowPeer(BroadcastAddress);
 }
 
-void KliveTech::HopRelayChannel()
-{
-    currentRelayChannel = currentRelayChannel >= 13 ? 1 : currentRelayChannel + 1;
-    esp_wifi_set_channel(currentRelayChannel, WIFI_SECOND_CHAN_NONE);
-    lastChannelHop = millis();
-}
-
 KliveTech::RelayAssembly *KliveTech::FindOrCreateAssembly(
     const uint8_t sourceAddress[6],
     const RelayPacket &packet)
@@ -2543,6 +2959,18 @@ void KliveTech::EspNowReceive(const uint8_t *sourceAddress, const uint8_t *data,
     xQueueSend(activeInstance->relayReceiveQueue, &queued, 0);
 }
 #endif
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
+void KliveTech::EspNowSent(const esp_now_send_info_t *, esp_now_send_status_t status)
+#else
+void KliveTech::EspNowSent(const uint8_t *, esp_now_send_status_t status)
+#endif
+{
+    if (activeInstance != nullptr)
+    {
+        activeInstance->RelaySendFinished(status == ESP_NOW_SEND_SUCCESS);
+    }
+}
 
 void KliveTech::CreateActionWithIntegerParam(
     const char *actionName,
